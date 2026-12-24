@@ -22,9 +22,13 @@ class TransitionAgent(SacAeAgent):
             ).to(self.device)
         self.encoder_optimizer.add_param_group({"params": self.transition.parameters()})
 
+    def normalize(self, obs):
+        return obs
+
     def update(self, replay_buffer, L, step):
         # Share the same sampled transition across the critic and dynamics losses.
         obs, action, reward, next_obs, not_done = replay_buffer.sample()
+        obs, next_obs = self.normalize(obs), self.normalize(next_obs)
         L.log("train/batch_reward", reward.mean(), step)
         self.update_critic(obs, action, reward, next_obs, not_done, L, step)
         if step % self.actor_update_freq == 0:
@@ -40,13 +44,13 @@ class TransitionAgent(SacAeAgent):
 
     def update_dynamics(self, obs, action, next_obs, L, step):
         z = self.critic.encoder(obs)
+        reconstruction = F.mse_loss(obs, self.decoder(z))
+        latent = (0.5 * z.square().sum(dim=1)).mean()
         prediction = self.transition(torch.cat((z, action), dim=-1))
         with torch.no_grad():
             target = self.critic.encoder(next_obs)
         # Average over samples and features, matching the tested reduction order.
         dynamics = (target - prediction).square().sum(dim=-1).mean() / z.size(-1)
-        reconstruction = F.mse_loss(obs, self.decoder(z))
-        latent = (0.5 * z.square().sum(dim=1)).mean()
         loss = reconstruction + self.decoder_latent_lambda * latent + 0.1 * dynamics
         self.encoder_optimizer.zero_grad()
         self.decoder_optimizer.zero_grad()
