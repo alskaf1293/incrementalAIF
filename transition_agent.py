@@ -1,0 +1,68 @@
+"""Deterministic latent dynamics for the state-based SAC+AE runner."""
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+import utils
+from sac_ae import SacAeAgent
+
+
+class TransitionAgent(SacAeAgent):
+    def __init__(self, *, action_shape, hidden_dim, encoder_feature_dim, **kwargs):
+        super().__init__(action_shape=action_shape, hidden_dim=hidden_dim,
+                         encoder_feature_dim=encoder_feature_dim, **kwargs)
+        # Keep the baseline policy's random stream unchanged.
+        with torch.random.fork_rng(devices=[]):
+            self.transition = nn.Sequential(
+                nn.Linear(encoder_feature_dim + action_shape[0], hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, encoder_feature_dim),
+            ).to(self.device)
+        self.encoder_optimizer.add_param_group({"params": self.transition.parameters()})
+
+    def update(self, replay_buffer, L, step):
+        # Share the same sampled transition across the critic and dynamics losses.
+        obs, action, reward, next_obs, not_done = replay_buffer.sample()
+        L.log("train/batch_reward", reward.mean(), step)
+        self.update_critic(obs, action, reward, next_obs, not_done, L, step)
+        if step % self.actor_update_freq == 0:
+            self.update_actor_and_alpha(obs, L, step)
+        if step % self.critic_target_update_freq == 0:
+            for name in ("Q1", "Q2"):
+                utils.soft_update_params(getattr(self.critic, name),
+                                         getattr(self.critic_target, name), self.critic_tau)
+            utils.soft_update_params(self.critic.encoder, self.critic_target.encoder,
+                                     self.encoder_tau)
+        if step % self.decoder_update_freq == 0:
+            self.update_dynamics(obs, action, next_obs, L, step)
+
+    def update_dynamics(self, obs, action, next_obs, L, step):
+        z = self.critic.encoder(obs)
+        prediction = self.transition(torch.cat((z, action), dim=-1))
+        with torch.no_grad():
+            target = self.critic.encoder(next_obs)
+        # Average over samples and features, matching the tested reduction order.
+        dynamics = (target - prediction).square().sum(dim=-1).mean() / z.size(-1)
+        reconstruction = F.mse_loss(obs, self.decoder(z))
+        latent = (0.5 * z.square().sum(dim=1)).mean()
+        loss = reconstruction + self.decoder_latent_lambda * latent + 0.1 * dynamics
+        self.encoder_optimizer.zero_grad()
+        self.decoder_optimizer.zero_grad()
+        loss.backward()
+        self.encoder_optimizer.step()
+        self.decoder_optimizer.step()
+        L.log("train_model/transition_mse", dynamics, step)
+        L.log("train_ae/ae_loss", loss, step)
+        self.decoder.log(L, step, log_freq=10000)
+
+    def save(self, model_dir, step):
+        super().save(model_dir, step)
+        torch.save(self.transition.state_dict(), Path(model_dir) / f"transition_{step}.pt")
+
+    def load(self, model_dir, step):
+        for name in ("actor", "critic", "decoder", "transition"):
+            path = Path(model_dir) / f"{name}_{step}.pt"
+            state = torch.load(path, map_location=self.device, weights_only=True)
+            getattr(self, name).load_state_dict(state)

@@ -3,6 +3,7 @@
 From the incrementalAIF root, with SAC+AE dependencies installed, run
 
     python train_mlp.py --seed 42
+    python train_mlp.py --transition --seed 42
 
 For a fresh checkout with an empty pytorch_sac_ae directory, first run
 
@@ -11,7 +12,9 @@ For a fresh checkout with an empty pytorch_sac_ae directory, first run
 
 The default run evaluates ten episodes every 10,000 agent steps, including
 step 60,000. Each step repeats one action for eight environment steps.
-Checkpoint files contain actor, critic and decoder weights only.
+With --transition the runner evaluates every 5,000 steps and adds a
+deterministic next-latent prediction loss with weight 0.1. Checkpoints
+contain actor, critic, decoder and (when enabled) transition weights.
 """
 
 import argparse
@@ -62,6 +65,8 @@ class MLPDecoder(nn.Sequential):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--transition", action="store_true",
+                        help="Train the deterministic latent transition model")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--work_dir", type=Path, help="New output directory")
     args = parser.parse_args()
@@ -75,7 +80,11 @@ def main():
 
     encoder._AVAILABLE_ENCODERS["mlp"] = MLPEncoder
     decoder._AVAILABLE_DECODERS["mlp"] = MLPDecoder
-    out = args.work_dir or Path("runs") / f"mlp_seed_{args.seed}"
+    if args.transition:
+        from transition_agent import TransitionAgent
+        train.SacAeAgent = TransitionAgent
+    prefix = "transition" if args.transition else "mlp"
+    out = args.work_dir or Path("runs") / f"{prefix}_seed_{args.seed}"
     if out.exists():
         parser.error(f"{out} already exists. Choose a fresh --work_dir.")
     out.mkdir(parents=True)
@@ -87,7 +96,7 @@ def main():
         "--encoder_type", "mlp", "--decoder_type", "mlp",
         "--encoder_feature_dim", "16", "--hidden_dim", "128",
         "--action_repeat", "8", "--batch_size", "128",
-        "--num_train_steps", "60001", "--eval_freq", "10000",
+        "--num_train_steps", "60001", "--eval_freq", "5000" if args.transition else "10000",
         "--num_eval_episodes", "10", "--seed", str(args.seed),
         "--save_model", "--work_dir", str(out),
     ]
