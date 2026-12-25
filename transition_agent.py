@@ -58,7 +58,8 @@ class TransitionAgent(SacAeAgent):
         self.encoder_optimizer.step()
         self.decoder_optimizer.step()
         L.log("train_model/transition_mse", dynamics, step)
-        L.log("train_ae/ae_loss", loss, step)
+        L.log("train/ae_loss", reconstruction, step)
+        L.log("train_ae/total_loss", loss, step)
         self.decoder.log(L, step, log_freq=10000)
 
     def save(self, model_dir, step):

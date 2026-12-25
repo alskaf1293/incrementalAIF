@@ -12,7 +12,7 @@ from torch.nn import functional as F
 import train
 import utils
 from transition_agent import TransitionAgent
-
+from avg.incremental_rl.td_error_scaler import TDErrorScaler
 
 class UnitNorm(nn.Module):
     def forward(self, features):
@@ -23,6 +23,9 @@ class NormalizedAgent(TransitionAgent):
     def __init__(self, *, obs_shape, **kwargs):
         super().__init__(obs_shape=obs_shape, **kwargs)
         self.obs_stats = RunningMeanStd(shape=obs_shape)
+        self.td_scaler = TDErrorScaler()
+        self.episode_return = 0.0
+        self.entropy_reward = 0.0
         # Keep the output layer indices and existing optimizer parameters.
         for net in (self.actor, self.critic.Q1, self.critic.Q2,
                     self.critic_target.Q1, self.critic_target.Q2):
@@ -36,14 +39,78 @@ class NormalizedAgent(TransitionAgent):
         std = obs.new_tensor(np.sqrt(self.obs_stats.var + 1e-8))
         return (obs - mean) / std
 
+    def update_td_scale(self, reward, done):
+        r_ent = reward + self.entropy_reward
+        self.episode_return += r_ent
+
+        if done:
+            self.td_scaler.update(
+                reward=r_ent,
+                gamma=0.0,
+                G=self.episode_return,
+            )
+            self.episode_return = 0.0
+        else:
+            self.td_scaler.update(
+                reward=r_ent,
+                gamma=self.discount,
+                G=None,
+            )
+
+
+    def update_critic(
+        self, obs, action, reward, next_obs, not_done, L, step
+    ):
+        with torch.no_grad():
+            _, policy_action, log_pi, _ = self.actor(next_obs)
+
+            target_Q1, target_Q2 = self.critic_target(
+                next_obs, policy_action
+            )
+
+            target_V = (
+                torch.min(target_Q1, target_Q2)
+                - self.alpha.detach() * log_pi
+            )
+
+            target_Q = reward + not_done * self.discount * target_V
+
+        current_Q1, current_Q2 = self.critic(obs, action)
+
+        # AVG TD-error scaling
+        sigma = float(self.td_scaler.sigma)
+
+        delta1 = (target_Q - current_Q1) / sigma
+        delta2 = (target_Q - current_Q2) / sigma
+
+        critic_loss = delta1.square().mean() + delta2.square().mean()
+
+        L.log("train_critic/loss", critic_loss, step)
+        L.log("train_critic/td_scale", sigma, step)
+
+        self.critic_optimizer.zero_grad()
+        critic_loss.backward()
+        self.critic_optimizer.step()
+
+        self.critic.log(L, step)
+
     @torch.no_grad()
     def _action(self, obs, sample):
         x = torch.as_tensor(obs, dtype=torch.float32, device=self.device)[None]
         mu, pi, _, _ = self.actor(self.normalize(x), compute_pi=sample, compute_log_pi=False)
         return (pi if sample else mu).cpu().numpy().flatten()
 
+    @torch.no_grad()
     def sample_action(self, obs):
-        return self._action(obs, True)
+        x = torch.as_tensor(
+            obs, dtype=torch.float32, device=self.device
+        )[None]
+
+        _, pi, log_pi, _ = self.actor(self.normalize(x))
+
+        self.entropy_reward = -(self.alpha * log_pi).item()
+
+        return pi.cpu().numpy().flatten()
 
     def select_action(self, obs):
         return self._action(obs, False)
@@ -107,6 +174,9 @@ def train_normalized(args):
                     agent.update(replay, logger, step)
             next_obs, reward, done, _ = env.step(action)
             agent.observe(next_obs)
+
+            if step >= args.init_steps:
+                agent.update_td_scale(reward, done)
             length += 1
             total += reward
             terminal = done and length < env._max_episode_steps

@@ -113,6 +113,11 @@ def main():
         "--save_model", "--work_dir", str(out),
     ]
     if args.avg_normalization:
+        sys.argv += [
+            "--actor_beta", "0.0",
+            "--critic_beta", "0.0",
+            "--save_tb",
+        ]
         train_normalized(train.parse_args())
     else:
         train.main()
