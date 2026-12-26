@@ -1,5 +1,6 @@
 """SAC+AE with a deterministic transition model and AVG normalization."""
 import json
+from collections import deque
 from pathlib import Path
 
 import dmc2gym
@@ -12,6 +13,7 @@ from torch.nn import functional as F
 import train
 import utils
 from transition_agent import TransitionAgent
+from training_state import save_training, restore_training
 from avg.incremental_rl.td_error_scaler import TDErrorScaler
 
 class UnitNorm(nn.Module):
@@ -136,28 +138,41 @@ def train_normalized(args):
     env.seed(args.seed)
     out = Path(args.work_dir)
     model = out / "model"
-    model.mkdir()
+    if args.save_model:
+        model.mkdir()
     args.obs_norm, args.pnorm, args.transition_weight = True, "both", 0.1
     (out / "args.json").write_text(json.dumps(vars(args), indent=4, sort_keys=True))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     shapes = env.observation_space.shape, env.action_space.shape
-    replay = utils.ReplayBuffer(*shapes, capacity=args.replay_buffer_capacity,
-                                batch_size=args.batch_size, device=device)
+    replay = None
+    if args.replay_buffer_capacity:
+        replay = utils.ReplayBuffer(*shapes, capacity=args.replay_buffer_capacity,
+                                    batch_size=args.batch_size, device=device)
     agent = train.make_agent(*shapes, args, device)
     logger = train.Logger(args.work_dir, use_tb=args.save_tb)
     video = train.VideoRecorder(None)
     done = True
-    episode = 0
+    start = episode = 0
+    recent = deque(maxlen=20)
+    if args.resume:
+        start, episode = restore_training(args.resume, agent, replay, env, args, recent)
     try:
-        for step in range(args.num_train_steps):
+        for step in range(start, args.num_train_steps):
             if done:
-                if step:
+                if step > start:
                     logger.log("train/episode_reward", total, step)
+                    recent.append(total)
+                    if len(recent) == 20:
+                        logger.log("train/mean_last_20", float(np.mean(recent)), step)
                     logger.dump(step)
-                if step % args.eval_freq == 0:
+                if step % args.eval_freq == 0 and (step > start or not args.resume):
                     logger.log("eval/episode", episode, step)
                     train.evaluate(env, agent, video, args.num_eval_episodes, logger, step)
-                    agent.save(model, step)
+                    if args.save_model:
+                        agent.save(model, step)
+                        if step:
+                            save_training(model / "latest.pt", agent, replay, env,
+                                          args, step, episode, recent)
                 if step == args.num_train_steps - 1:
                     break
                 obs = env.reset()
@@ -170,8 +185,9 @@ def train_normalized(args):
             else:
                 with utils.eval_mode(agent):
                     action = agent.sample_action(obs)
-                for _ in range(args.init_steps if step == args.init_steps else 1):
-                    agent.update(replay, logger, step)
+                if replay is not None:
+                    for _ in range(args.init_steps if step == args.init_steps else 1):
+                        agent.update(replay, logger, step)
             next_obs, reward, done, _ = env.step(action)
             agent.observe(next_obs)
 
@@ -180,7 +196,12 @@ def train_normalized(args):
             length += 1
             total += reward
             terminal = done and length < env._max_episode_steps
-            replay.add(obs, action, reward, next_obs, float(terminal))
+            if replay is None:
+                batch = tuple(torch.as_tensor(value, dtype=torch.float32, device=device)[None]
+                              for value in (obs, action, [reward], next_obs, [1.0 - terminal]))
+                agent.update_batch(batch, logger, step)
+            else:
+                replay.add(obs, action, reward, next_obs, float(terminal))
             obs = next_obs
     finally:
         env.close()

@@ -27,7 +27,10 @@ class TransitionAgent(SacAeAgent):
 
     def update(self, replay_buffer, L, step):
         # Share the same sampled transition across the critic and dynamics losses.
-        obs, action, reward, next_obs, not_done = replay_buffer.sample()
+        self.update_batch(replay_buffer.sample(), L, step)
+
+    def update_batch(self, batch, L, step):
+        obs, action, reward, next_obs, not_done = batch
         obs, next_obs = self.normalize(obs), self.normalize(next_obs)
         L.log("train/batch_reward", reward.mean(), step)
         self.update_critic(obs, action, reward, next_obs, not_done, L, step)
