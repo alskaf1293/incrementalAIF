@@ -9,12 +9,40 @@ import torch
 from gym.wrappers.normalize import RunningMeanStd
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.tensorboard import SummaryWriter
 
 import train
 import utils
 from transition_agent import TransitionAgent
 from training_state import save_training, restore_training
 from avg.incremental_rl.td_error_scaler import TDErrorScaler
+
+class EpisodeLogger(train.Logger):
+    """Keep detailed JSON logs but publish only episode and evaluation summaries."""
+    tags = {
+        "eval/episode_reward": "return/evaluation",
+        "train/mean_last_20": "return/training_mean_20",
+        "train_actor/loss": "loss/actor",
+        "train/ae_loss": "loss/reconstruction_mse",
+        "train_model/transition_mse": "loss/transition_mse",
+    }
+
+    def __init__(self, log_dir, use_tb):
+        super().__init__(log_dir, use_tb=False)
+        self.writer = SummaryWriter(str(Path(log_dir) / "tb"), flush_secs=5) if use_tb else None
+
+    def dump(self, step):
+        if self.writer:
+            for group in (self._train_mg, self._eval_mg):
+                for key, meter in group._meters.items():
+                    if key in self.tags:
+                        self.writer.add_scalar(self.tags[key], meter.value(), step)
+        super().dump(step)
+
+    def close(self):
+        if self.writer:
+            self.writer.close()
+
 
 class UnitNorm(nn.Module):
     def forward(self, features):
@@ -32,6 +60,30 @@ class NormalizedAgent(TransitionAgent):
         for net in (self.actor, self.critic.Q1, self.critic.Q2,
                     self.critic_target.Q1, self.critic_target.Q2):
             net.trunk[-2] = nn.Sequential(net.trunk[-2], UnitNorm())
+
+    def stabilize_world(self):
+        # The transition parameters are the encoder optimizer's second group.
+        for optimizer in (self.encoder_optimizer, self.decoder_optimizer):
+            for group in optimizer.param_groups:
+                group["betas"] = (0.0, group["betas"][1])
+        for net in (self.decoder, self.transition):
+            net[-2] = nn.Sequential(net[-2], UnitNorm())
+        self.world_mse = {}
+
+    def update_actor_and_alpha(self, obs, L, step):
+        if self.log_alpha_optimizer is not None:
+            return super().update_actor_and_alpha(obs, L, step)
+        # Same SAC actor objective, without a temperature update.
+        _, action, log_pi, log_std = self.actor(obs, detach_encoder=True)
+        q1, q2 = self.critic(obs, action, detach_encoder=True)
+        loss = (self.alpha * log_pi - torch.minimum(q1, q2)).mean()
+        self.actor_optimizer.zero_grad()
+        loss.backward()
+        self.actor_optimizer.step()
+        L.log("train_actor/loss", loss.detach(), step)
+        entropy = (log_std + 0.5 * np.log(2 * np.pi * np.e)).sum(-1).mean()
+        L.log("train_actor/entropy", entropy.detach(), step)
+        L.log("train_alpha/value", self.alpha, step)
 
     def observe(self, obs):
         self.obs_stats.update(np.asarray(obs, dtype=np.float64)[None])
@@ -66,9 +118,8 @@ class NormalizedAgent(TransitionAgent):
         with torch.no_grad():
             _, policy_action, log_pi, _ = self.actor(next_obs)
 
-            target_Q1, target_Q2 = self.critic_target(
-                next_obs, policy_action
-            )
+            bootstrap = self.critic if self.critic_target is None else self.critic_target
+            target_Q1, target_Q2 = bootstrap(next_obs, policy_action)
 
             target_V = (
                 torch.min(target_Q1, target_Q2)
@@ -149,7 +200,15 @@ def train_normalized(args):
         replay = utils.ReplayBuffer(*shapes, capacity=args.replay_buffer_capacity,
                                     batch_size=args.batch_size, device=device)
     agent = train.make_agent(*shapes, args, device)
-    logger = train.Logger(args.work_dir, use_tb=args.save_tb)
+    if args.fixed_alpha is not None:
+        agent.log_alpha.requires_grad_(False)
+        agent.log_alpha_optimizer = None
+    if args.world_stabilizers:
+        agent.stabilize_world()
+    if args.no_target:
+        # Drop the target after initialization to preserve the seed-42 RNG stream.
+        agent.critic_target = None
+    logger = EpisodeLogger(args.work_dir, use_tb=args.save_tb)
     video = train.VideoRecorder(None)
     done = True
     start = episode = 0
@@ -204,4 +263,5 @@ def train_normalized(args):
                 replay.add(obs, action, reward, next_obs, float(terminal))
             obs = next_obs
     finally:
+        logger.close()
         env.close()

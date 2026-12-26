@@ -6,6 +6,9 @@ From the incrementalAIF root, with SAC+AE dependencies installed, run
     python train_mlp.py --transition --seed 42
     python train_mlp.py --avg-normalization --seed 42
     python train_mlp.py --avg-normalization --no-replay --seed 42
+    python train_mlp.py --avg-normalization --no-replay --no-target --steps 2000000 --seed 42
+    python train_mlp.py --avg-normalization --no-replay --world-stabilizers --steps 2000000 --seed 42
+    python train_mlp.py --avg-normalization --no-replay --world-stabilizers --actor-every-step --fixed-alpha 0.05
 
 For a fresh checkout with an empty pytorch_sac_ae directory, first run
 
@@ -75,18 +78,31 @@ def main():
                         help="Train the deterministic latent transition model")
     parser.add_argument("--no-replay", action="store_true",
                         help="With --avg-normalization, learn from each single transition from step zero")
+    parser.add_argument("--no-target", action="store_true",
+                        help="Bootstrap from the online twin critics without target networks")
+    parser.add_argument("--world-stabilizers", action="store_true",
+                        help="Use beta1=0, decoder/transition PNorm and separate RMS loss scales")
+    parser.add_argument("--actor-every-step", action="store_true",
+                        help="Update the actor on every critic update")
+    parser.add_argument("--fixed-alpha", type=float, help="Constant entropy coefficient")
     parser.add_argument("--no-checkpoints", action="store_true")
     parser.add_argument("--steps", type=int, help="Total normalized training steps (multiple of 5000)")
     parser.add_argument("--resume", help="Normalized training checkpoint to resume in a new work_dir")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--work_dir", type=Path, help="New output directory")
     args = parser.parse_args()
+    if (args.actor_every_step or args.fixed_alpha is not None) and not args.avg_normalization:
+        parser.error("--actor-every-step and --fixed-alpha require --avg-normalization")
+    if args.fixed_alpha is not None and not 0 < args.fixed_alpha < float("inf"):
+        parser.error("--fixed-alpha must be positive and finite")
+    if args.world_stabilizers and not args.avg_normalization:
+        parser.error("--world-stabilizers requires --avg-normalization")
     if (args.resume or args.steps is not None) and not args.avg_normalization:
         parser.error("--steps and --resume require --avg-normalization")
     if args.steps is not None and (args.steps <= 0 or args.steps % 5000):
         parser.error("--steps must be a positive multiple of 5000")
-    if args.no_replay and not args.avg_normalization:
-        parser.error("--no-replay requires --avg-normalization")
+    if (args.no_replay or args.no_target) and not args.avg_normalization:
+        parser.error("--no-replay and --no-target require --avg-normalization")
     upstream = Path(__file__).resolve().parent / "pytorch_sac_ae"
     if not (upstream / "train.py").is_file():
         parser.error("Missing pytorch_sac_ae checkout. See --help for setup.")
@@ -107,6 +123,14 @@ def main():
     prefix = "transition" if args.transition else "mlp"
     if args.avg_normalization:
         prefix = "pnorm_online" if args.no_replay else "pnorm"
+    if args.no_target:
+        prefix += "_no_target"
+    if args.world_stabilizers:
+        prefix += "_world_stabilizers"
+    if args.actor_every_step:
+        prefix += "_every_step"
+    if args.fixed_alpha is not None:
+        prefix += f"_alpha_{args.fixed_alpha}"
     out = args.work_dir or Path("runs") / f"{prefix}_seed_{args.seed}"
     if out.exists():
         parser.error(f"{out} already exists. Choose a fresh --work_dir.")
@@ -134,8 +158,15 @@ def main():
             "--critic_beta", "0.0",
             "--save_tb",
         ]
+        if args.actor_every_step:
+            sys.argv += ["--actor_update_freq", "1"]
+        if args.fixed_alpha is not None:
+            sys.argv += ["--init_temperature", str(args.fixed_alpha)]
         config = train.parse_args()
+        config.fixed_alpha = args.fixed_alpha
         config.resume = args.resume
+        config.no_target = args.no_target
+        config.world_stabilizers = args.world_stabilizers
         if args.steps:
             config.num_train_steps = args.steps + 1
         train_normalized(config)

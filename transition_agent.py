@@ -10,6 +10,21 @@ from sac_ae import SacAeAgent
 
 
 class TransitionAgent(SacAeAgent):
+    world_mse = None
+
+    def scale_world_loss(self, name, mse, logger, step):
+        # Squaring an RMS-normalized residual divides MSE by its running mean.
+        # Keep the scale out of autograd and bound amplification near zero.
+        value = mse.detach().item()
+        previous = self.world_mse.get(name, value)
+        running = previous + 0.001 * (value - previous)
+        self.world_mse[name] = running
+        scale_sq = max(running, 1e-4)
+        scaled = mse / scale_sq
+        logger.log(f"train_model/{name}_rms_scale", scale_sq ** 0.5, step)
+        logger.log(f"train_model/{name}_scaled_mse", scaled.detach(), step)
+        return scaled
+
     def __init__(self, *, action_shape, hidden_dim, encoder_feature_dim, **kwargs):
         super().__init__(action_shape=action_shape, hidden_dim=hidden_dim,
                          encoder_feature_dim=encoder_feature_dim, **kwargs)
@@ -36,7 +51,7 @@ class TransitionAgent(SacAeAgent):
         self.update_critic(obs, action, reward, next_obs, not_done, L, step)
         if step % self.actor_update_freq == 0:
             self.update_actor_and_alpha(obs, L, step)
-        if step % self.critic_target_update_freq == 0:
+        if self.critic_target is not None and step % self.critic_target_update_freq == 0:
             for name in ("Q1", "Q2"):
                 utils.soft_update_params(getattr(self.critic, name),
                                          getattr(self.critic_target, name), self.critic_tau)
@@ -54,7 +69,11 @@ class TransitionAgent(SacAeAgent):
             target = self.critic.encoder(next_obs)
         # Average over samples and features, matching the tested reduction order.
         dynamics = (target - prediction).square().sum(dim=-1).mean() / z.size(-1)
-        loss = reconstruction + self.decoder_latent_lambda * latent + 0.1 * dynamics
+        rec_loss, dyn_loss = reconstruction, dynamics
+        if self.world_mse is not None:
+            rec_loss = self.scale_world_loss("reconstruction", reconstruction, L, step)
+            dyn_loss = self.scale_world_loss("transition", dynamics, L, step)
+        loss = rec_loss + self.decoder_latent_lambda * latent + 0.1 * dyn_loss
         self.encoder_optimizer.zero_grad()
         self.decoder_optimizer.zero_grad()
         loss.backward()

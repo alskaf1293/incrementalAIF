@@ -22,7 +22,10 @@ def unpack_rng(state):
 
 
 def save_training(path, agent, replay, env, args, step, episode, recent):
-    state = {name: getattr(agent, name).state_dict() for name in PARTS}
+    state = {name: getattr(agent, name).state_dict() for name in PARTS
+             if getattr(agent, name) is not None}
+    if agent.world_mse is not None:
+        state['world_mse'] = agent.world_mse.copy()
     stats = agent.obs_stats
     state.update(
         config=vars(args), step=step, episode=episode, recent=list(map(float, recent)),
@@ -48,6 +51,14 @@ def save_training(path, agent, replay, env, args, step, episode, recent):
 
 def restore_training(path, agent, replay, env, args, recent):
     state = torch.load(path, map_location='cpu', weights_only=True)
+    if ('log_alpha_optimizer' in state) != (agent.log_alpha_optimizer is not None):
+        raise ValueError('Checkpoint entropy tuning differs from --fixed-alpha setting')
+    if ('world_mse' in state) != (agent.world_mse is not None):
+        raise ValueError('Checkpoint differs from --world-stabilizers setting')
+    if agent.world_mse is not None:
+        agent.world_mse.update(state['world_mse'])
+    if ('critic_target' in state) != (agent.critic_target is not None):
+        raise ValueError('Checkpoint target network setting differs from --no-target')
     for k, value in state['config'].items():
         if k not in ('work_dir', 'num_train_steps', 'save_model', 'save_tb', 'resume'):
             if getattr(args, k) != value:
@@ -55,7 +66,8 @@ def restore_training(path, agent, replay, env, args, recent):
     if state['step'] >= args.num_train_steps - 1:
         raise ValueError('Set --steps above the checkpoint step')
     for name in PARTS:
-        getattr(agent, name).load_state_dict(state[name])
+        if getattr(agent, name) is not None:
+            getattr(agent, name).load_state_dict(state[name])
     with torch.no_grad():
         agent.log_alpha.copy_(state['log_alpha'])
     mean, var, count = state['obs']
