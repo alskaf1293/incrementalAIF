@@ -52,7 +52,7 @@ class TransitionAgent(SacAeAgent):
         if step % self.actor_update_freq == 0:
             self.update_actor_and_alpha(obs, L, step)
         if self.critic_target is not None and step % self.critic_target_update_freq == 0:
-            for name in ("Q1", "Q2"):
+            for name in ("Q1", "Q2") if hasattr(self.critic, "Q2") else ("Q1",):
                 utils.soft_update_params(getattr(self.critic, name),
                                          getattr(self.critic_target, name), self.critic_tau)
             utils.soft_update_params(self.critic.encoder, self.critic_target.encoder,

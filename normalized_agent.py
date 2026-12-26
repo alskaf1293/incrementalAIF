@@ -49,6 +49,21 @@ class UnitNorm(nn.Module):
         return F.normalize(features, dim=-1)
 
 
+class SingleCritic(nn.Module):
+    """Keep the original encoder and Q1 initialization, including PNorm."""
+    def __init__(self, critic):
+        super().__init__()
+        self.encoder = critic.encoder
+        self.Q1 = critic.Q1
+
+    def forward(self, obs, action, detach_encoder=False):
+        return (self.Q1(self.encoder(obs, detach=detach_encoder), action),)
+
+
+def policy_value(values):
+    return values[0] if len(values) == 1 else torch.minimum(*values)
+
+
 class NormalizedAgent(TransitionAgent):
     def __init__(self, *, obs_shape, **kwargs):
         super().__init__(obs_shape=obs_shape, **kwargs)
@@ -75,8 +90,8 @@ class NormalizedAgent(TransitionAgent):
             return super().update_actor_and_alpha(obs, L, step)
         # Same SAC actor objective, without a temperature update.
         _, action, log_pi, log_std = self.actor(obs, detach_encoder=True)
-        q1, q2 = self.critic(obs, action, detach_encoder=True)
-        loss = (self.alpha * log_pi - torch.minimum(q1, q2)).mean()
+        q = policy_value(self.critic(obs, action, detach_encoder=True))
+        loss = (self.alpha * log_pi - q).mean()
         self.actor_optimizer.zero_grad()
         loss.backward()
         self.actor_optimizer.step()
@@ -119,24 +134,16 @@ class NormalizedAgent(TransitionAgent):
             _, policy_action, log_pi, _ = self.actor(next_obs)
 
             bootstrap = self.critic if self.critic_target is None else self.critic_target
-            target_Q1, target_Q2 = bootstrap(next_obs, policy_action)
-
-            target_V = (
-                torch.min(target_Q1, target_Q2)
-                - self.alpha.detach() * log_pi
-            )
+            target_V = policy_value(bootstrap(next_obs, policy_action)) - self.alpha.detach() * log_pi
 
             target_Q = reward + not_done * self.discount * target_V
 
-        current_Q1, current_Q2 = self.critic(obs, action)
+        values = self.critic(obs, action)
 
         # AVG TD-error scaling
         sigma = float(self.td_scaler.sigma)
 
-        delta1 = (target_Q - current_Q1) / sigma
-        delta2 = (target_Q - current_Q2) / sigma
-
-        critic_loss = delta1.square().mean() + delta2.square().mean()
+        critic_loss = sum(((target_Q - q) / sigma).square().mean() for q in values)
 
         L.log("train_critic/loss", critic_loss, step)
         L.log("train_critic/td_scale", sigma, step)
@@ -145,7 +152,8 @@ class NormalizedAgent(TransitionAgent):
         critic_loss.backward()
         self.critic_optimizer.step()
 
-        self.critic.log(L, step)
+        if len(values) == 2:
+            self.critic.log(L, step)
 
     @torch.no_grad()
     def _action(self, obs, sample):
@@ -200,6 +208,11 @@ def train_normalized(args):
         replay = utils.ReplayBuffer(*shapes, capacity=args.replay_buffer_capacity,
                                     batch_size=args.batch_size, device=device)
     agent = train.make_agent(*shapes, args, device)
+    if args.single_critic:
+        agent.critic = SingleCritic(agent.critic)
+        agent.critic_target = SingleCritic(agent.critic_target)
+        agent.critic_optimizer = torch.optim.Adam(
+            agent.critic.parameters(), lr=args.critic_lr, betas=(args.critic_beta, 0.999))
     if args.fixed_alpha is not None:
         agent.log_alpha.requires_grad_(False)
         agent.log_alpha_optimizer = None

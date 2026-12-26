@@ -9,6 +9,7 @@ From the incrementalAIF root, with SAC+AE dependencies installed, run
     python train_mlp.py --avg-normalization --no-replay --no-target --steps 2000000 --seed 42
     python train_mlp.py --avg-normalization --no-replay --world-stabilizers --steps 2000000 --seed 42
     python train_mlp.py --avg-normalization --no-replay --world-stabilizers --actor-every-step --fixed-alpha 0.05
+    python train_mlp.py --avg-normalization --no-replay --world-stabilizers --actor-every-step --fixed-alpha 0.05 --single-critic --steps 2000000
 
 For a fresh checkout with an empty pytorch_sac_ae directory, first run
 
@@ -79,7 +80,9 @@ def main():
     parser.add_argument("--no-replay", action="store_true",
                         help="With --avg-normalization, learn from each single transition from step zero")
     parser.add_argument("--no-target", action="store_true",
-                        help="Bootstrap from the online twin critics without target networks")
+                        help="Bootstrap from the online critic without target networks")
+    parser.add_argument("--single-critic", action="store_true",
+                        help="Use only Q1 for policy and value updates with fixed alpha")
     parser.add_argument("--world-stabilizers", action="store_true",
                         help="Use beta1=0, decoder/transition PNorm and separate RMS loss scales")
     parser.add_argument("--actor-every-step", action="store_true",
@@ -91,6 +94,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--work_dir", type=Path, help="New output directory")
     args = parser.parse_args()
+    if args.single_critic and args.fixed_alpha is None:
+        parser.error("--single-critic requires --fixed-alpha")
     if (args.actor_every_step or args.fixed_alpha is not None) and not args.avg_normalization:
         parser.error("--actor-every-step and --fixed-alpha require --avg-normalization")
     if args.fixed_alpha is not None and not 0 < args.fixed_alpha < float("inf"):
@@ -125,6 +130,8 @@ def main():
         prefix = "pnorm_online" if args.no_replay else "pnorm"
     if args.no_target:
         prefix += "_no_target"
+    if args.single_critic:
+        prefix += "_single"
     if args.world_stabilizers:
         prefix += "_world_stabilizers"
     if args.actor_every_step:
@@ -164,6 +171,7 @@ def main():
             sys.argv += ["--init_temperature", str(args.fixed_alpha)]
         config = train.parse_args()
         config.fixed_alpha = args.fixed_alpha
+        config.single_critic = args.single_critic
         config.resume = args.resume
         config.no_target = args.no_target
         config.world_stabilizers = args.world_stabilizers
