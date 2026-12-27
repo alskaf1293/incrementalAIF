@@ -51,6 +51,8 @@ def save_training(path, agent, replay, env, args, step, episode, recent):
 
 def restore_training(path, agent, replay, env, args, recent):
     state = torch.load(path, map_location='cpu', weights_only=True)
+    if state["config"].get("no_target_encoder", False) != args.no_target_encoder:
+        raise ValueError("Checkpoint differs from --no-target-encoder setting")
     if state['config'].get('single_critic', False) != args.single_critic:
         raise ValueError('Checkpoint differs from --single-critic setting')
     if ('log_alpha_optimizer' in state) != (agent.log_alpha_optimizer is not None):

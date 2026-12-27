@@ -79,6 +79,8 @@ def main():
                         help="Train the deterministic latent transition model")
     parser.add_argument("--no-replay", action="store_true",
                         help="With --avg-normalization, learn from each single transition from step zero")
+    parser.add_argument("--no-target-encoder", action="store_true",
+                        help="Use the online encoder with the slow target Q head")
     parser.add_argument("--no-target", action="store_true",
                         help="Bootstrap from the online critic without target networks")
     parser.add_argument("--single-critic", action="store_true",
@@ -94,6 +96,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--work_dir", type=Path, help="New output directory")
     args = parser.parse_args()
+    if args.no_target_encoder and (args.no_target or not args.single_critic):
+        parser.error("--no-target-encoder requires --single-critic with a target critic")
     if args.single_critic and args.fixed_alpha is None:
         parser.error("--single-critic requires --fixed-alpha")
     if (args.actor_every_step or args.fixed_alpha is not None) and not args.avg_normalization:
@@ -132,6 +136,8 @@ def main():
         prefix += "_no_target"
     if args.single_critic:
         prefix += "_single"
+    if args.no_target_encoder:
+        prefix += "_no_target_encoder"
     if args.world_stabilizers:
         prefix += "_world_stabilizers"
     if args.actor_every_step:
@@ -174,6 +180,7 @@ def main():
         config.single_critic = args.single_critic
         config.resume = args.resume
         config.no_target = args.no_target
+        config.no_target_encoder = args.no_target_encoder
         config.world_stabilizers = args.world_stabilizers
         if args.steps:
             config.num_train_steps = args.steps + 1

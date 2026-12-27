@@ -221,6 +221,8 @@ def train_normalized(args):
     if args.no_target:
         # Drop the target after initialization to preserve the seed-42 RNG stream.
         agent.critic_target = None
+    elif args.no_target_encoder:
+        agent.critic_target.encoder = agent.critic.encoder
     logger = EpisodeLogger(args.work_dir, use_tb=args.save_tb)
     video = train.VideoRecorder(None)
     done = True

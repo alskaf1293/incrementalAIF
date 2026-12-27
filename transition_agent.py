@@ -55,8 +55,9 @@ class TransitionAgent(SacAeAgent):
             for name in ("Q1", "Q2") if hasattr(self.critic, "Q2") else ("Q1",):
                 utils.soft_update_params(getattr(self.critic, name),
                                          getattr(self.critic_target, name), self.critic_tau)
-            utils.soft_update_params(self.critic.encoder, self.critic_target.encoder,
-                                     self.encoder_tau)
+            if self.critic_target.encoder is not self.critic.encoder:
+                utils.soft_update_params(self.critic.encoder, self.critic_target.encoder,
+                                         self.encoder_tau)
         if step % self.decoder_update_freq == 0:
             self.update_dynamics(obs, action, next_obs, L, step)
 
