@@ -9,7 +9,7 @@ From the incrementalAIF root, with SAC+AE dependencies installed, run
     python train_mlp.py --avg-normalization --no-replay --no-target --steps 2000000 --seed 42
     python train_mlp.py --avg-normalization --no-replay --world-stabilizers --steps 2000000 --seed 42
     python train_mlp.py --avg-normalization --no-replay --world-stabilizers --actor-every-step --fixed-alpha 0.05
-    python train_mlp.py --avg-normalization --no-replay --world-stabilizers --actor-every-step --fixed-alpha 0.05 --single-critic --steps 2000000
+    python train_mlp.py --avg-normalization --no-replay --world-stabilizers --actor-every-step --fixed-alpha 0.05 --single-critic --steps 5000000 --seed 42
 
 For a fresh checkout with an empty pytorch_sac_ae directory, first run
 
@@ -84,7 +84,7 @@ def main():
     parser.add_argument("--no-target", action="store_true",
                         help="Bootstrap from the online critic without target networks")
     parser.add_argument("--single-critic", action="store_true",
-                        help="Use only Q1 for policy and value updates with fixed alpha")
+                        help="Use Q1 with fixed alpha and no target critic by default")
     parser.add_argument("--world-stabilizers", action="store_true",
                         help="Use beta1=0, decoder/transition PNorm and separate RMS loss scales")
     parser.add_argument("--actor-every-step", action="store_true",
@@ -98,6 +98,9 @@ def main():
     args = parser.parse_args()
     if args.no_target_encoder and (args.no_target or not args.single_critic):
         parser.error("--no-target-encoder requires --single-critic with a target critic")
+    # Keep --no-target-encoder as the explicit slow-Q baseline.
+    if args.single_critic and not args.no_target_encoder:
+        args.no_target = True
     if args.single_critic and args.fixed_alpha is None:
         parser.error("--single-critic requires --fixed-alpha")
     if (args.actor_every_step or args.fixed_alpha is not None) and not args.avg_normalization:
