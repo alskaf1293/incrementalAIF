@@ -15,7 +15,53 @@ import train
 import utils
 from transition_agent import TransitionAgent
 from training_state import save_training, restore_training
-from avg.incremental_rl.td_error_scaler import TDErrorScaler
+
+class RunningStats:
+    """Welford statistics with the original checkpoint fields and precision."""
+
+    def __init__(self):
+        self.n, self.m, self.s = 0.0, None, 0.0
+
+    def update(self, value):
+        x = np.array(value, dtype=np.float32)
+        self.n += 1
+        if self.n == 1:
+            self.m = x
+            return
+        delta = x - self.m
+        self.m += delta / self.n
+        self.s += delta * (x - self.m)
+
+    @property
+    def variance(self):
+        return self.s / self.n if self.n else 0.0
+
+
+class TDErrorScaler:
+    """Return-based scaling adapted from gauthamvasan/avg (MIT notice below)."""
+
+    def __init__(self):
+        self.gamma_rms = RunningStats()
+        self.return_sq_rms = RunningStats()
+        self.reward_rms = RunningStats()
+        self.return_rms = RunningStats()
+
+    def update(self, reward, gamma, G):
+        if G is not None:
+            self.return_sq_rms.update(G ** 2)
+            self.return_rms.update(G)
+        self.reward_rms.update(reward)
+        self.gamma_rms.update(gamma)
+
+    @property
+    def sigma(self):
+        returns = self.return_sq_rms
+        mean_square = returns.m if returns.n else 0.0
+        variance = self.reward_rms.variance + self.gamma_rms.variance * mean_square
+        if not returns.n and variance <= 0.01:
+            return 1.0
+        return np.sqrt(max(variance, 1e-4))
+
 
 class EpisodeLogger(train.Logger):
     """Keep detailed JSON logs but publish only episode and evaluation summaries."""
@@ -280,3 +326,27 @@ def train_normalized(args):
     finally:
         logger.close()
         env.close()
+
+
+# TD scaling code adapted from https://github.com/gauthamvasan/avg
+# MIT License
+#
+# Copyright (c) 2024 Gautham Vasan
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
