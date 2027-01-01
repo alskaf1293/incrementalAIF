@@ -20,12 +20,9 @@ By bringing active inference and reinforcement learning to a fully incremental s
 
 ## Running Cartpole Swingup
 
-The runner uses the original [SAC+AE](https://github.com/denisyarats/pytorch_sac_ae) actor and Q network. If the checkout is missing, install its dependencies and populate the directory with the pinned version.
+The runner is self-contained apart from its Python dependencies. The actor, critic and initialization are adapted from [SAC+AE](https://github.com/denisyarats/pytorch_sac_ae/tree/7fa560e21c026c04bb8dcd72959ecf4e3424476c) under the [MIT license](LICENSE-SAC-AE). You can train and resume checkpoints without cloning the upstream repository.
 
-```bash
-git clone https://github.com/denisyarats/pytorch_sac_ae.git pytorch_sac_ae
-git -C pytorch_sac_ae checkout 7fa560e21c026c04bb8dcd72959ecf4e3424476c
-```
+The CPU parity tests used PyTorch 2.4.1, NumPy 1.26.4, Gym 0.23.1, dm_control 1.0.54, dmc2gym 1.0.0 and TensorBoard 2.22.0.
 
 Run the five-network agent with one update per transition and no target networks.
 

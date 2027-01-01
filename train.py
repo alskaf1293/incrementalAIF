@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import random
 from collections import deque
 from pathlib import Path
 
@@ -15,8 +16,12 @@ from torch.utils.tensorboard import SummaryWriter
 
 from agent import Agent
 from checkpoint import restore_training, save_training, save_weights
-from pytorch_sac_ae.logger import Logger
-from pytorch_sac_ae.utils import set_seed_everywhere
+
+
+def set_seed_everywhere(seed):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
 
 
 def configuration():
@@ -43,7 +48,7 @@ def configuration():
     return args
 
 
-class EpisodeLogger(Logger):
+class EpisodeLogger:
     """Keep detailed JSON logs but publish only episode and evaluation summaries."""
     tags = {
         "eval/episode_reward": "return/evaluation",
@@ -54,16 +59,49 @@ class EpisodeLogger(Logger):
     }
 
     def __init__(self, log_dir):
-        super().__init__(log_dir, use_tb=False)
-        self.writer = SummaryWriter(str(Path(log_dir) / "tb"), flush_secs=5)
+        self.directory = Path(log_dir)
+        self.writer = SummaryWriter(str(self.directory / "tb"), flush_secs=5)
+        self.metrics = {"train": {}, "eval": {}}
+
+    def log(self, key, value, step, n=1):
+        # The episode boundary supplies the TensorBoard step for all its metrics.
+        group = self.metrics["train" if key.startswith("train") else "eval"]
+        total, count = group.get(key, (0, 0))
+        group[key] = (total + float(value), count + n)
 
     def dump(self, step):
-        if self.writer:
-            for group in (self._train_mg, self._eval_mg):
-                for key, meter in group._meters.items():
-                    if key in self.tags:
-                        self.writer.add_scalar(self.tags[key], meter.value(), step)
-        super().dump(step)
+        for prefix, group in self.metrics.items():
+            if not group:
+                continue
+            data = {}
+            for key, (total, count) in group.items():
+                mean = total / max(count, 1)
+                if key in self.tags:
+                    self.writer.add_scalar(self.tags[key], mean, step)
+                # Preserve the original JSON names, e.g. train_actor/loss -> actor_loss.
+                data[key[len(prefix) + 1:].replace("/", "_")] = mean
+            data["step"] = step
+            with (self.directory / f"{prefix}.log").open("a") as stream:
+                print(json.dumps(data), file=stream)
+            self.print_summary(prefix, data)
+            group.clear()
+
+    @staticmethod
+    def print_summary(prefix, data):
+        if prefix == "eval":
+            fields = [("step", "S", ".0f"), ("episode_reward", "ER", ".4f")]
+        else:
+            fields = [
+                ("episode", "E", ".0f"), ("step", "S", ".0f"),
+                ("duration", "D", ".1f"), ("episode_reward", "R", ".4f"),
+                ("batch_reward", "BR", ".4f"), ("actor_loss", "ALOSS", ".4f"),
+                ("critic_loss", "CLOSS", ".4f"), ("ae_loss", "RLOSS", ".4f"),
+            ]
+        parts = [f"| {prefix:5}"]
+        for key, label, fmt in fields:
+            unit = " s" if key == "duration" else ""
+            parts.append(f"{label}: {data.get(key, 0):{fmt}}{unit}")
+        print(" | ".join(parts))
 
     def close(self):
         self.writer.close()

@@ -1,22 +1,20 @@
 """The five networks and the original seed-compatible SAC+AE initialization."""
-import sys
-from pathlib import Path
+# Actor, critic and initialization adapted from Denis Yarats' SAC+AE (LICENSE-SAC-AE).
+import math
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-# SAC+AE uses absolute imports for its sibling modules.
-sys.path.insert(0, str(Path(__file__).resolve().parent / "pytorch_sac_ae"))
-try:
-    import encoder
-    from sac_ae import Actor, Critic, weight_init
-finally:
-    sys.path.pop(0)
+
+def weight_init(module):
+    if isinstance(module, nn.Linear):
+        nn.init.orthogonal_(module.weight)
+        nn.init.zeros_(module.bias)
 
 
 class MLPEncoder(nn.Module):
-    def __init__(self, obs_shape, feature_dim, num_layers, num_filters):
+    def __init__(self, obs_shape, feature_dim):
         super().__init__()
         self.feature_dim = feature_dim
         self.net = nn.Sequential(
@@ -44,12 +42,59 @@ class UnitNorm(nn.Module):
         return F.normalize(features, dim=-1)
 
 
-class SingleCritic(nn.Module):
-    """Keep the original encoder and Q1 initialization, including PNorm."""
-    def __init__(self, critic):
+def mlp(inputs, hidden, outputs):
+    return nn.Sequential(
+        nn.Linear(inputs, hidden), nn.ReLU(),
+        nn.Linear(hidden, hidden), nn.ReLU(),
+        nn.Linear(hidden, outputs),
+    )
+
+
+class Actor(nn.Module):
+    def __init__(self, obs_shape, actions, config):
         super().__init__()
-        self.encoder = critic.encoder
-        self.Q1 = critic.Q1
+        self.encoder = MLPEncoder(obs_shape, config.encoder_feature_dim)
+        self.trunk = mlp(self.encoder.feature_dim, config.hidden_dim, 2 * actions)
+        self.log_std_min = config.actor_log_std_min
+        self.log_std_max = config.actor_log_std_max
+        self.apply(weight_init)
+
+    def forward(self, obs, compute_pi=True, compute_log_pi=True, detach_encoder=False):
+        z = self.encoder(obs, detach=detach_encoder)
+        mu, raw = self.trunk(z).chunk(2, dim=-1)
+        span = self.log_std_max - self.log_std_min
+        log_std = self.log_std_min + 0.5 * span * (raw.tanh() + 1)
+        action = log_pi = None
+        if compute_pi:
+            noise = torch.randn_like(mu)
+            action = torch.tanh(mu + noise * log_std.exp())
+            if compute_log_pi:
+                # Gaussian log density with the tanh change of variables.
+                residual = (-0.5 * noise.pow(2) - log_std).sum(-1, keepdim=True)
+                log_pi = residual - 0.5 * math.log(2 * math.pi) * noise.size(-1)
+                log_pi -= torch.log(F.relu(1 - action.pow(2)) + 1e-6).sum(-1, keepdim=True)
+        return mu.tanh(), action, log_pi, log_std
+
+
+class QFunction(nn.Module):
+    def __init__(self, inputs, hidden):
+        super().__init__()
+        self.trunk = mlp(inputs, hidden, 1)
+
+    def forward(self, z, action):
+        return self.trunk(torch.cat((z, action), dim=1))
+
+
+class SingleCritic(nn.Module):
+    def __init__(self, obs_shape, actions, config):
+        super().__init__()
+        latent = config.encoder_feature_dim
+        self.encoder = MLPEncoder(obs_shape, latent)
+        self.Q1 = QFunction(latent + actions, config.hidden_dim)
+        # Preserve the original twin critic's RNG draws without keeping a second head.
+        unused_head = QFunction(latent + actions, config.hidden_dim)
+        self.apply(weight_init)
+        unused_head.apply(weight_init)
 
     def forward(self, obs, action, detach_encoder=False):
         return self.Q1(self.encoder(obs, detach=detach_encoder), action)
@@ -58,13 +103,11 @@ class SingleCritic(nn.Module):
 def build_networks(obs_shape, action_shape, device, config):
     hidden = config.hidden_dim
     latent = config.encoder_feature_dim
-    encoder._AVAILABLE_ENCODERS["mlp"] = MLPEncoder
-    # SAC+AE requires two unused convolution settings for its encoder factory.
-    shape = (obs_shape, action_shape, hidden, "mlp", latent)
-    actor = Actor(*shape, config.actor_log_std_min, config.actor_log_std_max, 4, 32)
-    critic = SingleCritic(Critic(*shape, 4, 32))
-    # Consume the old target initialization's random draws for exact seed parity.
-    Critic(*shape, 4, 32)
+    actions = action_shape[0]
+    actor = Actor(obs_shape, actions, config)
+    critic = SingleCritic(obs_shape, actions, config)
+    # The old target critic consumed random draws before decoder initialization.
+    SingleCritic(obs_shape, actions, config)
     actor.encoder = critic.encoder
     decoder = MLPDecoder(obs_shape, latent)
     decoder.apply(weight_init)
